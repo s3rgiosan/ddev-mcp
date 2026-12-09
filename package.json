@@ -1,0 +1,27 @@
+{
+  "name": "@s3rgiosan/ddev-mcp",
+  "version": "0.1.0",
+  "description": "MCP server that gives AI agents a fixed set of DDEV tools, run as a separate user so the agent never gets Docker access.",
+  "license": "MIT",
+  "author": "Sérgio Santos",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/s3rgiosan/ddev-mcp.git"
+  },
+  "bin": {
+    "ddev-mcp": "ddev-mcp"
+  },
+  "files": [
+    "ddev-mcp",
+    "examples",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

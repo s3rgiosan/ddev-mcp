@@ -1,0 +1,11 @@
+{
+  "projectsDir": "/srv/projects",
+  "stateDir": "/var/lib/ddev-mcp",
+  "previewHost": "127.0.0.1",
+  "portMin": 3000,
+  "portMax": 3999,
+  "projectTypes": ["wordpress", "php"],
+  "phpVersions": ["8.2", "8.3", "8.4"],
+  "databases": ["mariadb:10.11", "mariadb:11.4", "mariadb:11.8"],
+  "dockerHost": "unix:///run/user/1001/docker.sock"
+}

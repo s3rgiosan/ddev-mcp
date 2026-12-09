@@ -1,0 +1,810 @@
+#!/usr/bin/node
+// ddev-mcp: an MCP server (stdio) that gives AI agents a fixed set of DDEV
+// tools. Run it as a separate user that owns the Docker daemon, so the agent
+// itself never gets access to Docker. See README.md for the setup.
+//
+// Rules:
+// - The server checks every argument against the tool's input schema.
+// - Only projects that ddev_create made are accepted. ddev_create writes a
+//   registry entry in stateDir, outside projectsDir.
+// - Before each project command, the server checks the project folder and
+//   its .ddev tree (see verifyProject). After each ddev command, it removes
+//   group and other write from the .ddev tree (see hardenDdev).
+// - .ddev is mounted read-only in the web container, so code in the
+//   container cannot add hooks or compose files there.
+// - There is no tool to install DDEV add-ons, because add-ons can run
+//   install actions on the host.
+// - Commands run with execFile, a fixed environment and a timeout. Tool
+//   calls run one at a time.
+// - Each call is written to the log file.
+//
+// The settings come from /etc/ddev-mcp.json. The file must not be writable
+// by the agent's user.
+
+'use strict';
+
+const { execFile, execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const VERSION = '0.1.0';
+const CONFIG_FILE = '/etc/ddev-mcp.json';
+const NAME = /^[a-z0-9][a-z0-9-]*$/;
+const SUPPORTED = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const MAX_LINE = 1024 * 1024;
+const SETFACL = '/usr/bin/setfacl';
+
+// This compose file mounts .ddev read-only over the project mount in the
+// web container. Code in the container cannot change .ddev.
+const RO_COMPOSE_FILE = 'docker-compose.ddev-ro.yaml';
+const RO_COMPOSE = [
+	'services:',
+	'  web:',
+	'    volumes:',
+	'      - type: bind',
+	'        source: ./',
+	'        target: /var/www/html/.ddev',
+	'        read_only: true',
+	'',
+].join('\n');
+
+// DDEV makes .ddev/db_snapshots writable by all users, because the db
+// container writes there. The checks skip its contents.
+const SNAPSHOTS = 'db_snapshots';
+
+// After a container command, files that container root owns get group
+// write, so the agent's user can edit them. find runs in the container, so
+// a symlink can only point to files that the container already reaches.
+const GROUP_WRITE_FIX = [
+	'exec', '--raw', '--', 'find', '/var/www/html',
+	'-path', '/var/www/html/.ddev', '-prune', '-o',
+	'!', '-type', 'l', '!', '-perm', '-g+w', '-user', 'root',
+	'-exec', 'chmod', 'g+w', '{}', '+',
+];
+
+const DEFAULTS = {
+	projectsDir: '/srv/projects',
+	stateDir: '/var/lib/ddev-mcp',
+	previewHost: '127.0.0.1',
+	portMin: 3000,
+	portMax: 3999,
+	projectTypes: ['wordpress', 'php'],
+	phpVersions: ['8.2', '8.3', '8.4'],
+	databases: ['mariadb:10.11', 'mariadb:11.4', 'mariadb:11.8'],
+	ddev: '/usr/bin/ddev',
+	dockerHost: null,
+	logFile: null,
+	timeoutSeconds: 900,
+	maxOutput: 60000,
+};
+
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+// Reads the config file. A missing file gives the defaults.
+function loadConfig(file) {
+	let raw = {};
+	if (file && fs.existsSync(file)) {
+		try {
+			raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+		} catch (e) {
+			throw new Error(`${file}: ${e.message}`);
+		}
+		if (!isObject(raw)) throw new Error(`${file}: the config must be a JSON object`);
+	}
+	for (const key of Object.keys(raw)) {
+		if (!Object.hasOwn(DEFAULTS, key)) throw new Error(`unknown config key: ${key}`);
+	}
+	const config = { ...DEFAULTS, ...raw };
+	checkConfig(config);
+	return config;
+}
+
+function checkConfig(c) {
+	const fail = (msg) => {
+		throw new Error(`config: ${msg}`);
+	};
+	for (const key of ['projectTypes', 'phpVersions', 'databases']) {
+		const v = c[key];
+		if (!Array.isArray(v) || v.length === 0 || !v.every((s) => typeof s === 'string' && s !== '')) fail(`${key} must be a non-empty list of strings`);
+	}
+	for (const key of ['portMin', 'portMax']) {
+		if (!Number.isInteger(c[key]) || c[key] < 1 || c[key] > 65535) fail(`${key} must be an integer from 1 to 65535`);
+	}
+	if (c.portMin > c.portMax) fail('portMin must not be greater than portMax');
+	for (const key of ['timeoutSeconds', 'maxOutput']) {
+		if (!Number.isInteger(c[key]) || c[key] < 1) fail(`${key} must be a positive integer`);
+	}
+	for (const key of ['projectsDir', 'stateDir', 'ddev', 'logFile']) {
+		if (key === 'logFile' && c[key] === null) continue;
+		if (typeof c[key] !== 'string' || !path.isAbsolute(c[key])) fail(`${key} must be an absolute path`);
+	}
+	if (typeof c.previewHost !== 'string' || c.previewHost === '') fail('previewHost must be a non-empty string');
+	if (c.dockerHost !== null && (typeof c.dockerHost !== 'string' || c.dockerHost === '')) fail('dockerHost must be a string or null');
+}
+
+// The environment for ddev. It holds only what ddev and Docker need.
+function ddevEnv(config) {
+	const user = os.userInfo();
+	const env = {
+		HOME: user.homedir,
+		USER: user.username,
+		PATH: '/usr/local/bin:/usr/bin:/bin',
+		XDG_RUNTIME_DIR: `/run/user/${user.uid}`,
+		LANG: 'C.UTF-8',
+		NO_COLOR: '1',
+	};
+	if (config.dockerHost) env.DOCKER_HOST = config.dockerHost;
+	return env;
+}
+
+// Commands in the web container run with ddev exec --raw, so no shell on
+// the host parses the arguments. In the container, one fixed bash wrapper
+// sets umask 002 and then runs the command. Files that the command creates
+// stay writable by the group, so the agent's user can edit them.
+// dir is the working folder in the container (default: the project root).
+const inWeb = (cmd, dir) => ['exec', '--raw', ...(dir ? ['--dir', dir] : []), '--', 'bash', '-c', 'umask 002; exec "$@"', 'bash', ...cmd];
+
+function buildTools(config) {
+	const projectProp = {
+		type: 'string',
+		description: `Project folder name in ${config.projectsDir}.`,
+		pattern: NAME.source,
+	};
+	const argsProp = { type: 'array', items: { type: 'string' }, description: 'Arguments, one item per argument.' };
+	const projectOnly = { type: 'object', properties: { project: projectProp }, required: ['project'], additionalProperties: false };
+	const projectArgs = { type: 'object', properties: { project: projectProp, args: argsProp }, required: ['project', 'args'], additionalProperties: false };
+
+	return {
+		ddev_list: {
+			description: 'List the DDEV projects and their status.',
+			inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+			noProject: true,
+			run: () => ['list'],
+		},
+		ddev_describe: {
+			description: 'Show the status, URLs and services of a DDEV project.',
+			inputSchema: projectOnly,
+			run: () => ['describe'],
+		},
+		ddev_start: {
+			description: 'Start the containers of a DDEV project.',
+			inputSchema: projectOnly,
+			run: () => ['start', '-y'],
+		},
+		ddev_stop: {
+			description: 'Stop the containers of a DDEV project. The database is kept.',
+			inputSchema: projectOnly,
+			run: () => ['stop'],
+		},
+		ddev_restart: {
+			description: 'Restart the containers of a DDEV project, for example after a config change.',
+			inputSchema: projectOnly,
+			run: () => ['restart', '-y'],
+		},
+		ddev_logs: {
+			description: 'Show the last 200 log lines of the web or db container of a DDEV project.',
+			inputSchema: { type: 'object', properties: { project: projectProp, service: { type: 'string', enum: ['web', 'db'] } }, required: ['project', 'service'], additionalProperties: false },
+			run: (a) => ['logs', '-s', a.service, '--tail', '200'],
+		},
+		ddev_create: {
+			description: `Create a new DDEV project in ${config.projectsDir}/<project>. Does not start it.`,
+			inputSchema: {
+				type: 'object',
+				properties: {
+					project: projectProp,
+					project_type: { type: 'string', enum: config.projectTypes },
+					php_version: { type: 'string', enum: config.phpVersions },
+					database: { type: 'string', enum: config.databases },
+					port: { type: 'integer', minimum: config.portMin, maximum: config.portMax, description: `Preview port. The preview is at http://${config.previewHost}:<port>.` },
+					docroot: { type: 'string', pattern: '^[a-z0-9][a-z0-9_/-]*$', description: 'Docroot relative to the project, for example "web".' },
+				},
+				required: ['project', 'project_type', 'php_version', 'database', 'port', 'docroot'],
+				additionalProperties: false,
+			},
+			create: true,
+			run: (a) => [
+				'config',
+				`--project-name=${a.project}`,
+				`--project-type=${a.project_type}`,
+				`--php-version=${a.php_version}`,
+				`--database=${a.database}`,
+				`--docroot=${a.docroot}`,
+				`--host-webserver-port=${a.port}`,
+				'--bind-all-interfaces=true',
+				`--web-environment-add=DDEV_PRIMARY_URL=http://${config.previewHost}:${a.port},WP_CLI_ALLOW_ROOT=1`,
+			],
+		},
+		wp: {
+			description: 'Run WP-CLI in the docroot of the web container, for example ["plugin", "list"].',
+			inputSchema: projectArgs,
+			container: true,
+			run: (a, p) => inWeb(['wp', ...a.args], path.posix.join('/var/www/html', p.docroot)),
+		},
+		composer: {
+			description: 'Run Composer in the web container, for example ["install"].',
+			inputSchema: projectArgs,
+			container: true,
+			run: (a) => inWeb(['composer', ...a.args]),
+		},
+		npm: {
+			description: 'Run npm in the web container, for example ["run", "build"].',
+			inputSchema: projectArgs,
+			container: true,
+			run: (a) => inWeb(['npm', ...a.args]),
+		},
+		exec: {
+			description: 'Run any command in the web container, one item per argument, for example ["vendor/bin/phpunit"]. No shell: use ["bash", "-c", "..."] for pipes.',
+			inputSchema: projectArgs,
+			container: true,
+			run: (a) => inWeb(a.args),
+		},
+	};
+}
+
+// Checks arguments against the tool's input schema. The server does not
+// rely on the client to do this. Object.hasOwn keeps names such as
+// __proto__ and constructor from matching the prototype.
+function validate(schema, args) {
+	if (!isObject(args)) throw new Error('arguments must be an object');
+	for (const key of Object.keys(args)) {
+		if (!Object.hasOwn(schema.properties, key)) throw new Error(`unknown argument: ${key}`);
+	}
+	for (const key of schema.required || []) {
+		if (args[key] === undefined || args[key] === null) throw new Error(`missing argument: ${key}`);
+	}
+	for (const [key, value] of Object.entries(args)) {
+		const p = schema.properties[key];
+		if (p.type === 'string') {
+			if (typeof value !== 'string') throw new Error(`${key} must be a string`);
+			if (p.enum && !p.enum.includes(value)) throw new Error(`${key} must be one of: ${p.enum.join(', ')}`);
+			if (p.pattern && !new RegExp(p.pattern).test(value)) throw new Error(`${key} does not match ${p.pattern}`);
+		} else if (p.type === 'integer') {
+			if (!Number.isInteger(value) || value < p.minimum || value > p.maximum) throw new Error(`${key} must be an integer from ${p.minimum} to ${p.maximum}`);
+		} else if (p.type === 'array') {
+			if (!Array.isArray(value) || !value.every((s) => typeof s === 'string')) throw new Error(`${key} must be a list of strings`);
+		}
+	}
+}
+
+// File status from lstat or fstat, with the inode as a string, because
+// 64-bit inode numbers do not fit in a JavaScript number.
+function statInfo(s) {
+	return {
+		dir: s.isDirectory(),
+		file: s.isFile(),
+		link: s.isSymbolicLink(),
+		mode: Number(s.mode & 0o7777n),
+		uid: Number(s.uid),
+		ino: String(s.ino),
+		nlink: Number(s.nlink),
+	};
+}
+
+// Returns null when the path does not exist. Does not follow symlinks.
+function lstatOrNull(p) {
+	try {
+		return statInfo(fs.lstatSync(p, { bigint: true }));
+	} catch (e) {
+		if (e.code === 'ENOENT') return null;
+		throw e;
+	}
+}
+
+function checkName(name) {
+	if (typeof name !== 'string' || !NAME.test(name)) throw new Error(`bad project name: ${name}`);
+}
+
+// The agent's user can write in projectsDir. Without the sticky bit, it
+// could rename a project folder and put another folder in its place.
+function checkProjectsDir(config) {
+	const s = fs.statSync(config.projectsDir);
+	if (!s.isDirectory()) throw new Error(`projectsDir ${config.projectsDir} is not a folder`);
+	if (s.uid !== process.getuid() && s.uid !== 0) throw new Error(`projectsDir ${config.projectsDir} must be owned by the server user or root`);
+	if ((s.mode & 0o022) && !(s.mode & 0o1000)) throw new Error(`projectsDir ${config.projectsDir} is writable by group or others and has no sticky bit`);
+}
+
+const registryFile = (config, name) => path.join(config.stateDir, `${name}.json`);
+
+// Reads the registry entry that ddev_create wrote for the project.
+function readRegistry(config, name) {
+	const file = registryFile(config, name);
+	const s = lstatOrNull(file);
+	if (!s) throw new Error(`refused: ${name} was not created by ddev-mcp (no entry in ${config.stateDir})`);
+	if (!s.file) throw new Error(`refused: ${file} is not a regular file`);
+	let entry;
+	try {
+		entry = JSON.parse(fs.readFileSync(file, 'utf8'));
+	} catch (e) {
+		throw new Error(`refused: ${file}: ${e.message}`);
+	}
+	if (!isObject(entry) || entry.project !== name || typeof entry.docroot !== 'string' || typeof entry.dirIno !== 'string' || typeof entry.ddevIno !== 'string') {
+		throw new Error(`refused: ${file} is not a valid registry entry`);
+	}
+	return entry;
+}
+
+// Calls visit(fullPath, stat, label) for .ddev and every entry in it,
+// parents first. Uses lstat and never follows symlinks. Throws on a
+// symlink, on a file that is not a regular file or folder, and on an entry
+// that the server user does not own. Skips the contents of db_snapshots.
+function walkDdev(ddevDir, visit) {
+	const uid = process.getuid();
+	const go = (rel) => {
+		const full = rel ? path.join(ddevDir, rel) : ddevDir;
+		const label = rel ? `.ddev/${rel}` : '.ddev';
+		const s = lstatOrNull(full);
+		if (!s) throw new Error(`refused: ${label} is missing`);
+		if (s.link) throw new Error(`refused: ${label} is a symlink`);
+		if (!s.dir && !s.file) throw new Error(`refused: ${label} is not a regular file or folder`);
+		if (s.uid !== uid) throw new Error(`refused: ${label} is not owned by the server user`);
+		if (rel === SNAPSHOTS) {
+			if (!s.dir) throw new Error(`refused: ${label} is not a folder`);
+			return;
+		}
+		visit(full, s, label);
+		if (s.dir) for (const child of fs.readdirSync(full).sort()) go(rel ? path.join(rel, child) : child);
+	};
+	go('');
+}
+
+// Removes group and other write from the .ddev tree (chmod -R go-w),
+// except db_snapshots. Each file is opened with O_NOFOLLOW and changed
+// through its file descriptor, so a symlink swapped in after the lstat is
+// never followed. The mode change only removes bits.
+function hardenDdev(ddevDir) {
+	const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK, O_DIRECTORY } = fs.constants;
+	walkDdev(ddevDir, (full, s, label) => {
+		if (!(s.mode & 0o022)) return;
+		let fd;
+		try {
+			fd = fs.openSync(full, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | (s.dir ? O_DIRECTORY : 0));
+		} catch (e) {
+			throw new Error(`refused: cannot open ${label}: ${e.code || e.message}`);
+		}
+		try {
+			const now = statInfo(fs.fstatSync(fd, { bigint: true }));
+			if (now.ino !== s.ino || now.uid !== process.getuid()) throw new Error(`refused: ${label} changed during the permission fix`);
+			fs.fchmodSync(fd, now.mode & ~0o022);
+		} finally {
+			fs.closeSync(fd);
+		}
+	});
+}
+
+// Checks the .ddev tree of a project folder. entry is the registry entry.
+function checkDdevTree(dir, entry) {
+	const ddev = path.join(dir, '.ddev');
+	const s = lstatOrNull(ddev);
+	if (!s || s.link || !s.dir) throw new Error('refused: .ddev is not a real folder');
+	if (s.ino !== entry.ddevIno) throw new Error('refused: .ddev is not the folder that ddev_create made');
+	walkDdev(ddev, (full, st, label) => {
+		if (st.mode & 0o022) throw new Error(`refused: ${label} is writable by group or others`);
+		if (st.file && st.nlink > 1) throw new Error(`refused: ${label} has more than one hard link`);
+	});
+	let ro = null;
+	try {
+		ro = fs.readFileSync(path.join(ddev, RO_COMPOSE_FILE), 'utf8');
+	} catch {}
+	if (ro !== RO_COMPOSE) throw new Error(`refused: .ddev/${RO_COMPOSE_FILE} is missing or changed`);
+	// An extra check only. YAML escapes can hide the key, so this is not a
+	// guarantee. The read-only mount and the permission checks are the
+	// defense.
+	for (const f of fs.readdirSync(ddev)) {
+		if (/^config.*\.ya?ml$/.test(f) && /exec-host/.test(fs.readFileSync(path.join(ddev, f), 'utf8'))) {
+			throw new Error(`refused: .ddev/${f} has an exec-host hook`);
+		}
+	}
+}
+
+// Returns the docroot of a project, relative to the project folder.
+// The registry entry has it. Without an entry, it is read from
+// .ddev/config.yaml. WP-CLI runs there.
+function docroot(dir, entry) {
+	let d;
+	if (entry && typeof entry.docroot === 'string') {
+		d = entry.docroot;
+	} else {
+		const text = fs.readFileSync(path.join(dir, '.ddev', 'config.yaml'), 'utf8');
+		const m = text.match(/^docroot:[ \t]*(["']?)([^"'#\s]*)\1[ \t]*(?:#.*)?$/m);
+		d = m ? m[2] : '';
+	}
+	if (path.posix.isAbsolute(d) || d.split('/').includes('..')) throw new Error(`bad docroot: ${d}`);
+	return d;
+}
+
+// Checks a registered project before a command. Returns the project folder,
+// the registry entry and the docroot.
+function verifyProject(config, name) {
+	checkName(name);
+	checkProjectsDir(config);
+	const entry = readRegistry(config, name);
+	const dir = path.join(config.projectsDir, name);
+	const s = lstatOrNull(dir);
+	if (!s) throw new Error(`refused: ${dir} is missing`);
+	if (s.link || !s.dir) throw new Error(`refused: ${dir} is not a real folder`);
+	if (s.uid !== process.getuid()) throw new Error(`refused: ${dir} is not owned by the server user`);
+	if (!(s.mode & 0o1000)) throw new Error(`refused: ${dir} has no sticky bit`);
+	if (s.ino !== entry.dirIno) throw new Error(`refused: ${dir} is not the folder that ddev_create made`);
+	if (fs.realpathSync(dir) !== path.join(fs.realpathSync(config.projectsDir), name)) throw new Error(`refused: ${dir} resolves outside projectsDir`);
+	checkDdevTree(dir, entry);
+	const d = docroot(dir, entry);
+	// An extra check only: DDEV writes files such as wp-config-ddev.php in
+	// the docroot from the host, so the docroot path must not use symlinks.
+	let p = dir;
+	for (const part of d.split('/').filter(Boolean)) {
+		p = path.join(p, part);
+		const ps = lstatOrNull(p);
+		if (!ps) break;
+		if (ps.link) throw new Error(`refused: docroot ${d} contains a symlink`);
+	}
+	return { dir, entry, docroot: d };
+}
+
+// Opens a folder without following symlinks, checks that the server user
+// owns it, sets its mode, and returns its inode.
+function chmodOwnedDir(p, mode) {
+	const { O_RDONLY, O_NOFOLLOW, O_DIRECTORY } = fs.constants;
+	const fd = fs.openSync(p, O_RDONLY | O_NOFOLLOW | O_DIRECTORY);
+	try {
+		const s = statInfo(fs.fstatSync(fd, { bigint: true }));
+		if (!s.dir || s.uid !== process.getuid()) throw new Error(`refused: ${p} is not a folder of the server user`);
+		fs.fchmodSync(fd, mode);
+		return s.ino;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+// A new .ddev inherits the default ACL of projectsDir, which gives the
+// group write and makes the server ignore its umask. Removing the ACL makes
+// the files that DDEV writes in .ddev follow umask 022.
+function dropAcl(p) {
+	if (process.platform !== 'linux') return;
+	try {
+		execFileSync(SETFACL, ['-b', '-k', '--', p], { env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' }, stdio: 'pipe', timeout: 30000 });
+	} catch (e) {
+		throw new Error(`cannot remove the ACL from ${p} with ${SETFACL}: ${e.message}`);
+	}
+}
+
+// Keeps the first 20% and the last 80% of a long output.
+function cutOutput(text, max) {
+	if (text.length <= max) return text;
+	const head = Math.floor(max * 0.2);
+	const tail = max - head;
+	return `${text.slice(0, head)}\n[... ${text.length - max} characters cut ...]\n${text.slice(text.length - tail)}`;
+}
+
+const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
+const validId = (id) => typeof id === 'string' || (typeof id === 'number' && Number.isFinite(id));
+
+function createServer(config) {
+	const tools = buildTools(config);
+	const env = ddevEnv(config);
+	const logFile = config.logFile || path.join(os.userInfo().homedir, 'ddev-mcp.log');
+
+	function log(entry) {
+		try {
+			fs.appendFileSync(logFile, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 });
+		} catch {}
+	}
+
+	// Runs ddev. Sends SIGTERM at the timeout and SIGKILL 30 seconds later.
+	// Gives up waiting 5 seconds after that, for example when a child
+	// process of ddev keeps the output open.
+	function runDdev(dir, args, timeoutSeconds = config.timeoutSeconds) {
+		return new Promise((resolve) => {
+			const ms = timeoutSeconds * 1000;
+			let timedOut = false;
+			let done = false;
+			const timers = [];
+			const finish = (err, stdout, stderr) => {
+				if (done) return;
+				done = true;
+				timers.forEach(clearTimeout);
+				const text = cutOutput([stdout, stderr].filter(Boolean).join(stdout && stderr ? '\n--- stderr ---\n' : ''), config.maxOutput);
+				const status = [];
+				if (!err) status.push('exit 0');
+				else {
+					if (typeof err.code === 'number') status.push(`exit ${err.code}`);
+					else if (typeof err.code === 'string') status.push(`error: ${err.message}`);
+					else if (!err.signal) status.push(`error: ${err.message}`);
+					if (err.signal) status.push(`signal ${err.signal}`);
+					if (timedOut) status.push(`timed out after ${timeoutSeconds} s`);
+				}
+				resolve({ text: `${text}\n[${status.join(', ')}]`, isError: Boolean(err) });
+			};
+			const child = execFile(config.ddev, args, { cwd: dir, env, maxBuffer: 16 * 1024 * 1024 }, finish);
+			timers.push(setTimeout(() => {
+				timedOut = true;
+				child.kill('SIGTERM');
+			}, ms));
+			timers.push(setTimeout(() => child.kill('SIGKILL'), ms + 30000));
+			timers.push(setTimeout(() => finish({ signal: 'SIGKILL', message: 'no exit' }, '', ''), ms + 35000));
+		});
+	}
+
+	const result = (text, isError) => ({ content: [{ type: 'text', text }], isError });
+
+	// Makes a project. The order matters:
+	// 1. Make the folder with one non-recursive mkdir, so an existing name or
+	//    symlink fails. Set setgid and sticky: the agent's user cannot rename
+	//    or delete the server user's entries, such as .ddev.
+	// 2. Make .ddev without the inherited ACL, then run ddev config.
+	// 3. Add the read-only mount for .ddev, remove group write in .ddev.
+	// 4. Write the registry entry last. Without it, the project is refused.
+	async function createProject(name, tool, args) {
+		const project = args.project;
+		checkName(project);
+		checkProjectsDir(config);
+		const state = fs.statSync(config.stateDir, { throwIfNoEntry: false });
+		if (!state || !state.isDirectory()) throw new Error(`stateDir ${config.stateDir} is missing (see README)`);
+		const file = registryFile(config, project);
+		if (lstatOrNull(file)) throw new Error(`refused: ${file} already exists`);
+		const dir = path.join(config.projectsDir, project);
+		if (lstatOrNull(dir)) throw new Error(`refused: ${dir} already exists`);
+		try {
+			fs.mkdirSync(dir);
+		} catch (e) {
+			if (e.code === 'EEXIST') throw new Error(`refused: ${dir} already exists`);
+			throw e;
+		}
+		const dirIno = chmodOwnedDir(dir, 0o3775);
+		const ddev = path.join(dir, '.ddev');
+		try {
+			fs.mkdirSync(ddev, 0o755);
+		} catch (e) {
+			if (e.code === 'EEXIST') throw new Error(`refused: ${ddev} already exists`);
+			throw e;
+		}
+		dropAcl(ddev);
+		const ddevIno = chmodOwnedDir(ddev, 0o755);
+
+		const ddevArgs = tool.run(args);
+		log({ tool: name, project, args: ddevArgs });
+		const r = await runDdev(dir, ddevArgs);
+		if (r.isError) {
+			try {
+				hardenDdev(ddev);
+			} catch {}
+			log({ tool: name, project, exitError: true });
+			return result(`${r.text}\n[ddev config failed. ${dir} is not registered. Remove it before a new ddev_create with this name.]`, true);
+		}
+		fs.writeFileSync(path.join(ddev, RO_COMPOSE_FILE), RO_COMPOSE, { flag: 'wx', mode: 0o644 });
+		hardenDdev(ddev);
+		const entry = {
+			project,
+			project_type: args.project_type,
+			php_version: args.php_version,
+			database: args.database,
+			port: args.port,
+			docroot: args.docroot,
+			dirIno,
+			ddevIno,
+			created: new Date().toISOString(),
+		};
+		checkDdevTree(dir, entry);
+		fs.writeFileSync(file, JSON.stringify(entry, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+		log({ tool: name, project, exitError: false, registered: file });
+		return result(r.text, false);
+	}
+
+	async function callTool(name, args) {
+		const tool = typeof name === 'string' && Object.hasOwn(tools, name) ? tools[name] : null;
+		if (!tool) return result(`unknown tool: ${name}`, true);
+		if (args === undefined) args = {};
+		try {
+			validate(tool.inputSchema, args);
+			if (tool.create) return await createProject(name, tool, args);
+			if (tool.noProject) {
+				const ddevArgs = tool.run(args);
+				log({ tool: name, args: ddevArgs });
+				const r = await runDdev(config.projectsDir, ddevArgs);
+				log({ tool: name, exitError: r.isError });
+				return result(r.text, r.isError);
+			}
+			const p = verifyProject(config, args.project);
+			const ddevArgs = tool.run(args, p);
+			log({ tool: name, project: args.project, args: ddevArgs });
+			const r = await runDdev(p.dir, ddevArgs);
+			let text = r.text;
+			let isError = r.isError;
+			if (tool.container) {
+				const fix = await runDdev(p.dir, GROUP_WRITE_FIX, 120);
+				if (fix.isError) text += '\n[group write fix in the container failed]';
+			}
+			try {
+				hardenDdev(path.join(p.dir, '.ddev'));
+			} catch (e) {
+				text += `\n[${e.message}]`;
+				isError = true;
+			}
+			log({ tool: name, project: args.project, exitError: isError });
+			return result(text, isError);
+		} catch (e) {
+			log({ tool: name, project: isObject(args) ? args.project : undefined, refused: e.message });
+			return result(e.message, true);
+		}
+	}
+
+	async function handle(msg) {
+		if (!isObject(msg)) return rpcError(null, -32600, 'invalid request: a message must be a JSON object');
+		const { id, method, params } = msg;
+		if (method === undefined) {
+			// A response to a server request. The server sends none.
+			if (id !== undefined) return null;
+			return rpcError(null, -32600, 'invalid request: no method');
+		}
+		if (msg.jsonrpc !== '2.0' || typeof method !== 'string') return rpcError(validId(id) ? id : null, -32600, 'invalid request');
+		if (id === undefined) return null; // A notification gets no reply.
+		if (!validId(id)) return rpcError(null, -32600, 'invalid request: id must be a string or a number');
+		if (params !== undefined && !isObject(params)) return rpcError(id, -32602, 'params must be an object');
+		switch (method) {
+			case 'initialize': {
+				const v = params && params.protocolVersion;
+				return { jsonrpc: '2.0', id, result: {
+					protocolVersion: SUPPORTED.includes(v) ? v : SUPPORTED[0],
+					capabilities: { tools: {} },
+					serverInfo: { name: 'ddev-mcp', version: VERSION },
+				} };
+			}
+			case 'ping':
+				return { jsonrpc: '2.0', id, result: {} };
+			case 'tools/list':
+				return { jsonrpc: '2.0', id, result: {
+					tools: Object.entries(tools).map(([name, t]) => ({ name, description: t.description, inputSchema: t.inputSchema })),
+				} };
+			case 'tools/call': {
+				const name = params && params.name;
+				if (typeof name !== 'string') return rpcError(id, -32602, 'params.name must be a string');
+				if (!Object.hasOwn(tools, name)) return rpcError(id, -32602, `unknown tool: ${name.slice(0, 100)}`);
+				return { jsonrpc: '2.0', id, result: await callTool(name, params.arguments) };
+			}
+			default:
+				return rpcError(id, -32601, `method not found: ${method.slice(0, 100)}`);
+		}
+	}
+
+	return { tools, handle, callTool, runDdev };
+}
+
+// Reads JSON-RPC messages, one per line, and answers them one at a time in
+// order. A line longer than maxLine bytes is dropped and answered with
+// -32600; the reader does not keep more than maxLine bytes of one line.
+// While many messages wait, the input stream is paused.
+function createConnection(server, write, options = {}) {
+	const maxLine = options.maxLine || MAX_LINE;
+	const input = options.input || null;
+	let parts = [];
+	let size = 0;
+	let tooLong = false;
+	let queue = Promise.resolve();
+	let pending = 0;
+	let paused = false;
+
+	const send = (msg) => {
+		if (!msg) return;
+		try {
+			write(JSON.stringify(msg) + '\n');
+		} catch {}
+	};
+
+	const idOf = (msg) => (isObject(msg) && validId(msg.id) ? msg.id : null);
+
+	async function processLine(line) {
+		if (!line.trim()) return null;
+		let msg;
+		try {
+			msg = JSON.parse(line);
+		} catch {
+			return rpcError(null, -32700, 'parse error');
+		}
+		try {
+			return await server.handle(msg);
+		} catch (e) {
+			return rpcError(idOf(msg), -32603, `internal error: ${e && e.message}`);
+		}
+	}
+
+	function enqueue(job) {
+		pending++;
+		if (input && !paused && pending > 32) {
+			paused = true;
+			input.pause();
+		}
+		queue = queue.then(async () => {
+			try {
+				send(await job());
+			} catch (e) {
+				send(rpcError(null, -32603, `internal error: ${e && e.message}`));
+			} finally {
+				pending--;
+				if (input && paused && pending < 8) {
+					paused = false;
+					input.resume();
+				}
+			}
+		});
+	}
+
+	function endLine() {
+		if (tooLong) enqueue(() => rpcError(null, -32600, `invalid request: line longer than ${maxLine} bytes`));
+		else if (size) {
+			const line = Buffer.concat(parts, size).toString('utf8');
+			enqueue(() => processLine(line));
+		}
+		parts = [];
+		size = 0;
+		tooLong = false;
+	}
+
+	function push(chunk) {
+		let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+		while (buf.length) {
+			const nl = buf.indexOf(0x0a);
+			const piece = nl === -1 ? buf : buf.subarray(0, nl);
+			if (!tooLong) {
+				if (size + piece.length > maxLine) {
+					tooLong = true;
+					parts = [];
+					size = 0;
+				} else if (piece.length) {
+					parts.push(Buffer.from(piece));
+					size += piece.length;
+				}
+			}
+			if (nl === -1) break;
+			endLine();
+			buf = buf.subarray(nl + 1);
+		}
+	}
+
+	// Resolves when all queued messages have answers.
+	async function drain() {
+		let q;
+		do {
+			q = queue;
+			await q;
+		} while (q !== queue);
+	}
+
+	return { push, end: endLine, drain };
+}
+
+function main() {
+	// ddev and the server write files on the host with umask 022, so the
+	// agent's user cannot change them (see dropAcl for .ddev).
+	process.umask(0o022);
+	const config = loadConfig(CONFIG_FILE);
+	// The agent's user starts the server from its own folders, which the
+	// server user may not be able to enter.
+	process.chdir(config.projectsDir);
+
+	const report = (e) => {
+		try {
+			process.stderr.write(`ddev-mcp: internal error: ${(e && e.stack) || e}\n`);
+		} catch {}
+	};
+	process.on('uncaughtException', report);
+	process.on('unhandledRejection', report);
+	process.stdout.on('error', () => process.exit(0));
+
+	const conn = createConnection(createServer(config), (s) => process.stdout.write(s), { input: process.stdin });
+	process.stdin.on('data', (chunk) => conn.push(chunk));
+	process.stdin.on('end', () => conn.end());
+}
+
+if (require.main === module) {
+	try {
+		main();
+	} catch (e) {
+		process.stderr.write(`ddev-mcp: ${e.message}\n`);
+		process.exit(1);
+	}
+} else {
+	module.exports = {
+		loadConfig, buildTools, validate, verifyProject, checkDdevTree, hardenDdev, docroot, cutOutput,
+		createServer, createConnection, inWeb, DEFAULTS, RO_COMPOSE, RO_COMPOSE_FILE, SUPPORTED, GROUP_WRITE_FIX,
+	};
+}
