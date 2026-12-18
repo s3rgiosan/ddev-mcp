@@ -1,6 +1,6 @@
 {
   "name": "@s3rgiosan/ddev-mcp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "MCP server that gives AI agents a fixed set of DDEV tools, run as a separate user so the agent never gets Docker access.",
   "license": "MIT",
   "author": "Sérgio Santos",

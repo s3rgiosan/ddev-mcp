@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.0.1] (2026-12-18)
+
 - The group write fix after container commands now leaves files and folders without group read as they are, so files that a script made private stay private.
 
 ## [1.0.0] (2026-12-18)
@@ -14,5 +16,6 @@
 - At start, the server refuses an unsafe setup: a config file that root does not own or that others can write, a `projectsDir` mount without `nosuid` and `nodev`, or a home folder of the server user that is open to the group or others.
 - Commands run with `spawn`, a fixed environment, a timeout and an output cap, one tool call at a time. Every call is logged.
 
-[Unreleased]: https://github.com/s3rgiosan/ddev-mcp/compare/1.0.0...HEAD
+[Unreleased]: https://github.com/s3rgiosan/ddev-mcp/compare/1.0.1...HEAD
+[1.0.1]: https://github.com/s3rgiosan/ddev-mcp/compare/1.0.0...1.0.1
 [1.0.0]: https://github.com/s3rgiosan/ddev-mcp/releases/tag/1.0.0
