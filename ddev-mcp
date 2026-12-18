@@ -168,6 +168,8 @@ const SNAPSHOTS = 'db_snapshots';
 // Folders that container root cannot read are skipped: the agent's user
 // owns them (for example a private .claude folder), so they hold no files
 // of container root.
+// Files and folders without group read are private. The fix leaves their
+// mode as it is, so a file that a script made private stays private.
 // Files of container root that are not folders or symlinks lose the setuid
 // and setgid bits. Container root is the server user on the host, so such
 // a setuid file would run as the server user for the agent's user. A
@@ -179,11 +181,11 @@ const GROUP_WRITE_FIX = [
 	'exec', '--raw', '--', 'find', '/var/www/html',
 	'-path', '/var/www/html/.ddev', '-prune', '-o',
 	'-type', 'd', '(', '!', '-readable', '-o', '!', '-executable', ')', '-prune', '-o',
-	'-type', 'd', '-user', 'root', '(', '!', '-perm', '-g+w', '-o', '!', '-perm', '-g+s', ')',
+	'-type', 'd', '-user', 'root', '-perm', '-g+rx', '(', '!', '-perm', '-g+w', '-o', '!', '-perm', '-g+s', ')',
 	'-exec', 'chmod', 'g+ws', '{}', '+', '-o',
 	'!', '-type', 'd', '!', '-type', 'l', '-user', 'root', '-perm', '/6000',
 	'-exec', 'chmod', 'ug-s', '{}', '+', '-false', '-o',
-	'!', '-type', 'd', '!', '-type', 'l', '!', '-perm', '-g+w', '-user', 'root',
+	'!', '-type', 'd', '!', '-type', 'l', '!', '-perm', '-g+w', '-perm', '-g+r', '-user', 'root',
 	'-exec', 'chmod', 'g+w', '{}', '+',
 ];
 

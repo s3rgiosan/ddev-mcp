@@ -858,13 +858,24 @@ test('the group write fix skips folders that container root cannot read', () => 
 test('the group write fix gives folders group write and setgid, and files group write', () => {
 	const i = m.GROUP_WRITE_FIX.indexOf('-executable') + 4;
 	assert.deepEqual(m.GROUP_WRITE_FIX.slice(i), [
-		'-type', 'd', '-user', 'root', '(', '!', '-perm', '-g+w', '-o', '!', '-perm', '-g+s', ')',
+		'-type', 'd', '-user', 'root', '-perm', '-g+rx', '(', '!', '-perm', '-g+w', '-o', '!', '-perm', '-g+s', ')',
 		'-exec', 'chmod', 'g+ws', '{}', '+', '-o',
 		'!', '-type', 'd', '!', '-type', 'l', '-user', 'root', '-perm', '/6000',
 		'-exec', 'chmod', 'ug-s', '{}', '+', '-false', '-o',
-		'!', '-type', 'd', '!', '-type', 'l', '!', '-perm', '-g+w', '-user', 'root',
+		'!', '-type', 'd', '!', '-type', 'l', '!', '-perm', '-g+w', '-perm', '-g+r', '-user', 'root',
 		'-exec', 'chmod', 'g+w', '{}', '+',
 	]);
+});
+
+test('the group write fix skips files and folders without group read', () => {
+	const fix = m.GROUP_WRITE_FIX;
+	const dir = fix.indexOf('g+ws');
+	assert.deepEqual(fix.slice(dir - 15, dir - 9), ['-user', 'root', '-perm', '-g+rx', '(', '!']);
+	const file = fix.lastIndexOf('g+w');
+	assert.deepEqual(fix.slice(file - 9, file - 3), ['!', '-perm', '-g+w', '-perm', '-g+r', '-user']);
+	// The setuid clause has no group read condition.
+	const i = fix.indexOf('/6000');
+	assert.ok(!fix.slice(i - 9, i + 1).includes('-g+r'));
 });
 
 // ddev_clone and ddev_delete

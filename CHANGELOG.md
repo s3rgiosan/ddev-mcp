@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- The group write fix after container commands now leaves files and folders without group read as they are, so files that a script made private stay private.
+
 ## [1.0.0] (2026-12-18)
 
 - First stable release. One-file MCP server (Node.js 20 or later, no dependencies) that runs as the user that owns the rootless Docker daemon, so the agent never gets Docker access.
