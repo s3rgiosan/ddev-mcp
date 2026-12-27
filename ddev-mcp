@@ -154,6 +154,80 @@ function mediaConf(productionUrl, host, subdomains) {
 	return lines.join('\n');
 }
 
+// WordPress refuses new users with the names in blockedLogins. DDEV copies
+// .ddev/php/*.ini to the PHP settings of the web server and of the command
+// line, so PHP runs LOGINS_PHP_FILE before every script. WordPress turns
+// callbacks that are in $wp_filter before it loads into normal filters. The
+// site's own files do not change, and .ddev is read-only in the containers.
+const LOGINS_PHP_FILE = 'ddev-mcp-logins.php';
+const LOGINS_INI_FILE = path.join('php', 'ddev-mcp-logins.ini');
+const LOGINS_INI = [
+	'; WordPress refuses new users with generic names. ddev-mcp writes this file.',
+	`auto_prepend_file = /var/www/html/.ddev/${LOGINS_PHP_FILE}`,
+	'',
+].join('\n');
+// The names go into PHP single quotes, so quotes and backslashes are refused.
+// WordPress trims user names and joins repeated spaces before it compares
+// them, so only single spaces between other characters can match. It refuses
+// names longer than 60 characters itself.
+const LOGIN = /^(?=.{1,60}$)[A-Za-z0-9_.@-]+( [A-Za-z0-9_.@-]+)*$/;
+// PHP has one auto_prepend_file. The xhprof settings of DDEV use it for this
+// file, and LOGINS_INI replaces that value, so LOGINS_PHP_FILE loads the file.
+const XHPROF_PREPEND = '/usr/local/bin/xhprof/xhprof_prepend.php';
+
+function loginsPhp(logins) {
+	return [
+		'<?php',
+		'// WordPress refuses new users with these names. ddev-mcp writes this file',
+		'// from blockedLogins in its config.',
+		"$GLOBALS['wp_filter']['illegal_user_logins'][10]['ddev-mcp'] = [",
+		"\t'accepted_args' => 1,",
+		"\t'function'      => static function ( $logins ) {",
+		'\t\t// The WordPress test suite installs its site with the user admin.',
+		"\t\tif ( defined( 'WP_TESTS_DOMAIN' ) ) {",
+		'\t\t\treturn $logins;',
+		'\t\t}',
+		`\t\t$blocked = [${logins.length ? ` ${logins.map((l) => `'${l}'`).join(', ')} ` : ''}];`,
+		'\t\t// WordPress also checks the names when it updates a user, for example',
+		'\t\t// for a password reset, so the names of existing users stay allowed.',
+		"\t\t$unused = array_filter( $blocked, static function ( $name ) { return ! username_exists( $name ); } );",
+		'\t\treturn array_merge( (array) $logins, $unused );',
+		'\t},',
+		'];',
+		'',
+		'// ddev xhprof on needs this file before every script.',
+		`if ( extension_loaded( 'xhprof' ) && is_file( '${XHPROF_PREPEND}' ) ) {`,
+		`\trequire_once '${XHPROF_PREPEND}';`,
+		'}',
+		'',
+	].join('\n');
+}
+
+// Writes the two files when they are missing or old. The PHP file goes first,
+// because PHP stops with an error when auto_prepend_file does not exist. For
+// the same reason, a rename replaces an old file in one step. The process ID
+// keeps the temporary files of two servers apart. An empty list adds no files,
+// but empties the list of a project that has them.
+function writeLoginBlock(ddevDir, logins) {
+	const files = [[LOGINS_PHP_FILE, loginsPhp(logins)], [LOGINS_INI_FILE, LOGINS_INI]];
+	if (!logins.length && !files.some(([f]) => lstatOrNull(path.join(ddevDir, f)))) return;
+	const phpDir = path.join(ddevDir, 'php');
+	if (!lstatOrNull(phpDir)) fs.mkdirSync(phpDir, 0o755);
+	for (const [name, wanted] of files) {
+		const file = path.join(ddevDir, name);
+		if (lstatOrNull(file) && fs.readFileSync(file, 'utf8') === wanted) continue;
+		const temp = `${file}.${process.pid}.tmp`;
+		fs.rmSync(temp, { force: true });
+		try {
+			fs.writeFileSync(temp, wanted, { flag: 'wx', mode: 0o644 });
+			fs.renameSync(temp, file);
+		} catch (e) {
+			fs.rmSync(temp, { force: true });
+			throw e;
+		}
+	}
+}
+
 // DDEV makes .ddev/db_snapshots writable by all users, because the db
 // container writes there. The checks skip its contents.
 const SNAPSHOTS = 'db_snapshots';
@@ -208,6 +282,7 @@ const DEFAULTS = {
 	sanitizeDir: null,
 	cloneMaxBytes: 20 * 1024 ** 3,
 	cloneMaxFiles: 500000,
+	blockedLogins: ['admin', 'administrator', 'root', 'test', 'tester', 'testuser', 'demo', 'user', 'guest', 'wordpress', 'snapshots'],
 };
 
 // File names that ddev_import_db accepts in intakeDir/<project>/.
@@ -304,6 +379,9 @@ function checkConfig(c) {
 	for (const key of ['projectTypes', 'phpVersions', 'databases']) {
 		const v = c[key];
 		if (!Array.isArray(v) || v.length === 0 || !v.every((s) => typeof s === 'string' && s !== '')) fail(`${key} must be a non-empty list of strings`);
+	}
+	if (!Array.isArray(c.blockedLogins) || !c.blockedLogins.every((l) => typeof l === 'string' && LOGIN.test(l))) {
+		fail('blockedLogins must be a list of user names of at most 60 characters: letters, digits, _ . @ - and single spaces between them');
 	}
 	for (const key of ['portMin', 'portMax']) {
 		if (!Number.isInteger(c[key]) || c[key] < 1 || c[key] > 65535) fail(`${key} must be an integer from 1 to 65535`);
@@ -424,7 +502,7 @@ function buildTools(config) {
 			],
 		},
 		wp: {
-			description: 'Run WP-CLI in the docroot of the web container, for example ["plugin", "list"].',
+			description: `Run WP-CLI in the docroot of the web container, for example ["plugin", "list"].${config.blockedLogins.length ? ` WordPress refuses new users named ${config.blockedLogins.join(', ')}. With one of these names, wp core install reports success but makes no user: add one with wp user create <name> <email> --role=administrator.` : ''}`,
 			inputSchema: projectArgs,
 			container: true,
 			run: (a, p) => inWeb(['wp', ...a.args], path.posix.join('/var/www/html', p.docroot)),
@@ -1676,6 +1754,7 @@ function createServer(config, { pathWalk = false } = {}) {
 			if (!lstatOrNull(nginxDir)) fs.mkdirSync(nginxDir, 0o755);
 			fs.writeFileSync(path.join(ddev, MEDIA_CONF_FILE), mediaConf(args.production_url, host, subdomains), { flag: 'wx', mode: 0o644 });
 		}
+		writeLoginBlock(ddev, config.blockedLogins);
 		hardenDdev(ddev);
 		const entry = {
 			project,
@@ -1876,6 +1955,7 @@ function createServer(config, { pathWalk = false } = {}) {
 		const harden = (...names) => names.forEach((n) => hardenDdev(path.join(config.projectsDir, n, '.ddev')));
 		const step = async (label, target, ddevArgs, show = (t) => t) => {
 			const v = verifyProject(config, target);
+			writeLoginBlock(path.join(v.dir, '.ddev'), config.blockedLogins);
 			log({ tool: name, project, step: label, args: ddevArgs });
 			const r = await runDdev(v.dir, ddevArgs, remaining(), null, { cancellable: true });
 			harden(target);
@@ -2046,6 +2126,7 @@ function createServer(config, { pathWalk = false } = {}) {
 		const nginxDir = path.join(ddevDir, 'nginx');
 		if (!lstatOrNull(nginxDir)) fs.mkdirSync(nginxDir, 0o755);
 		fs.writeFileSync(path.join(ddevDir, IMPORT_CONF_FILE), IMPORT_CONF, { flag: 'wx', mode: 0o644 });
+		writeLoginBlock(ddevDir, config.blockedLogins);
 		const p = verifyProject(config, project);
 		const restartArgs = tools.ddev_restart.run({ project });
 		log({ tool: name, project, step: 'restart (site closed)', args: restartArgs });
@@ -2250,7 +2331,11 @@ function createServer(config, { pathWalk = false } = {}) {
 			const p = verifyProject(config, args.project);
 			// A 503 file that an interrupted ddev_import_db left goes before
 			// the next start or restart.
-			const opened = (name === 'ddev_start' || name === 'ddev_restart') && removeImportConf(path.join(p.dir, '.ddev'));
+			const starts = name === 'ddev_start' || name === 'ddev_restart';
+			const opened = starts && removeImportConf(path.join(p.dir, '.ddev'));
+			// ddev exec starts a stopped project, so the container tools write
+			// the user name block too.
+			if (starts || tool.container) writeLoginBlock(path.join(p.dir, '.ddev'), config.blockedLogins);
 			const ddevArgs = tool.run(args, p);
 			log({ tool: name, project: args.project, args: ddevArgs });
 			const r = await runDdev(p.dir, ddevArgs, config.timeoutSeconds, null, { cancellable: true });
@@ -2578,6 +2663,7 @@ if (require.main === module) {
 		loadConfig, buildTools, validate, verifyProject, checkDdevTree, hardenDdev, docroot, cutOutput, importPlan, WIPE_DB,
 		createServer, createConnection, inWeb, DEFAULTS, RO_COMPOSE, RO_COMPOSE_FILE, HOSTS_COMPOSE_FILE, MEDIA_CONF_FILE, hostsCompose, mediaConf, SUPPORTED, GROUP_WRITE_FIX,
 		RO_COMPOSE_OLD, IMPORT_CONF_FILE, IMPORT_CONF, LIST_ARGS, ddevListNames, mountOptionsFor, checkProjectsMount, checkHomeMode, checkConfigFile, startupChecks,
+		LOGINS_PHP_FILE, LOGINS_INI_FILE, LOGINS_INI, loginsPhp, writeLoginBlock,
 		UNLIST_ARGS, serveStdio, MAX_TIMEOUT_SECONDS,
 	};
 }

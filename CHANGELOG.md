@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- WordPress refuses new users with a generic name, such as `admin`, `test` or `demo`, in every project. `blockedLogins` in the config holds the names, and `[]` turns it off. Projects that exist get the block the next time a ddev-mcp tool starts their containers. Projects that already run get it on the next `ddev_start` or `ddev_restart`. Users that already have such a name keep working. The WordPress test suite can still use every name.
+
 ## [1.0.1] (2026-12-18)
 
 - The group write fix after container commands now leaves files and folders without group read as they are, so files that a script made private stay private.

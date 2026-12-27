@@ -2926,3 +2926,155 @@ test('batch elements that have not started at shutdown get an error', async () =
 test('the 503 file keeps /phpstatus open for the health check', () => {
 	assert.match(m.IMPORT_CONF, /^if \(\$uri != \/phpstatus\) \{\n {4}return 503;\n\}$/m);
 });
+
+// Blocked user names
+
+const loginFiles = (ddev) => [m.LOGINS_PHP_FILE, m.LOGINS_INI_FILE].map((f) => path.join(ddev, f));
+
+test('loadConfig checks blockedLogins and accepts an empty list', () => {
+	const file = path.join(tmp('cfg-'), 'c.json');
+	const load = (blockedLogins) => {
+		fs.writeFileSync(file, JSON.stringify({ blockedLogins }));
+		return m.loadConfig(file).blockedLogins;
+	};
+	for (const bad of ['admin', null, [1], [''], ["a'b"], ['a\\'], ['a\nb'], [' '], ['admin '], [' admin'], ['a  b'], ['a'.repeat(61)]]) assert.throws(() => load(bad), /blockedLogins must be a list of user names/);
+	assert.deepEqual(load([]), []);
+	assert.deepEqual(load(['admin', 'web.master@x', 'site owner', 'a'.repeat(60)]), ['admin', 'web.master@x', 'site owner', 'a'.repeat(60)]);
+	for (const name of ['admin', 'test', 'demo']) assert.ok(m.DEFAULTS.blockedLogins.includes(name));
+});
+
+test('ddev_create writes the user name block', async () => {
+	const fake = fakeDdev();
+	const config = tempConfig({ ddev: fake.bin, blockedLogins: ['admin', 'demo'] });
+	const r = await m.createServer(config).callTool('ddev_create', createArgs);
+	assert.equal(r.isError, false, text(r));
+	const [php, ini] = loginFiles(path.join(config.projectsDir, 'site', '.ddev'));
+	assert.match(fs.readFileSync(php, 'utf8'), /\[ 'admin', 'demo' \]/);
+	assert.match(fs.readFileSync(ini, 'utf8'), /^auto_prepend_file = \/var\/www\/html\/\.ddev\/ddev-mcp-logins\.php$/m);
+	for (const f of [php, ini]) assert.equal(fs.statSync(f).mode & 0o777, 0o644);
+	assert.doesNotThrow(() => m.verifyProject(config, 'site'));
+});
+
+test('ddev_start and ddev_restart write the user name block in a project that does not have the current one', async () => {
+	const fake = fakeDdev();
+	const config = tempConfig({ ddev: fake.bin, blockedLogins: ['admin'] });
+	const { ddev } = makeProject(config, 'site');
+	const [php, ini] = loginFiles(ddev);
+	const server = m.createServer(config);
+	for (const [name, args] of [['ddev_describe', {}], ['ddev_logs', { service: 'web' }], ['ddev_stop', {}]]) await server.callTool(name, { project: 'site', ...args });
+	assert.ok(!fs.existsSync(php));
+	assert.equal((await server.callTool('ddev_start', { project: 'site' })).isError, false);
+	assert.equal(fs.readFileSync(php, 'utf8'), m.loginsPhp(['admin']));
+	fs.writeFileSync(php, '<?php // old\n');
+	fs.unlinkSync(ini);
+	assert.equal((await server.callTool('ddev_restart', { project: 'site' })).isError, false);
+	assert.equal(fs.readFileSync(php, 'utf8'), m.loginsPhp(['admin']));
+	assert.equal(fs.readFileSync(ini, 'utf8'), m.LOGINS_INI);
+});
+
+test('an empty blockedLogins adds no files and empties the block of a project that has one', async () => {
+	const fake = fakeDdev();
+	const config = tempConfig({ ddev: fake.bin, blockedLogins: [] });
+	const { ddev } = makeProject(config, 'site');
+	const [php, ini] = loginFiles(ddev);
+	const server = m.createServer(config);
+	await server.callTool('ddev_start', { project: 'site' });
+	assert.ok(!fs.existsSync(php) && !fs.existsSync(ini));
+	m.writeLoginBlock(ddev, ['admin']);
+	await server.callTool('ddev_restart', { project: 'site' });
+	assert.equal(fs.readFileSync(php, 'utf8'), m.loginsPhp([]));
+	assert.ok(fs.existsSync(ini));
+});
+
+test('the wp tool names the blocked user names and the wp core install trap', () => {
+	const wp = (blockedLogins) => m.buildTools({ ...m.DEFAULTS, blockedLogins }).wp.description;
+	assert.match(wp(['admin', 'demo']), /refuses new users named admin, demo\. With one of these names, wp core install reports success but makes no user: add one with wp user create <name> <email> --role=administrator\./);
+	assert.doesNotMatch(wp([]), /refuses/);
+});
+
+// A line in the log for each ddev command: did the block exist when it ran?
+const blockLog = () => {
+	const file = path.join(tmp('block-'), 'log');
+	const script = `if [ -f .ddev/${m.LOGINS_PHP_FILE} ] && [ -f .ddev/${m.LOGINS_INI_FILE} ]; then b=yes; else b=no; fi
+printf '%s\\n' "$(basename "$(pwd -P)") $1 $b" >> '${file}'`;
+	return { script, lines: () => fs.readFileSync(file, 'utf8').trim().split('\n'), clear: () => fs.rmSync(file, { force: true }) };
+};
+
+test('the container tools write the user name block before ddev exec can start a stopped project', async () => {
+	for (const name of ['wp', 'composer', 'npm', 'exec']) {
+		const log = blockLog();
+		const config = tempConfig({ ddev: fakeDdev(log.script).bin });
+		makeProject(config, 'site');
+		const r = await m.createServer(config).callTool(name, { project: 'site', args: ['x'] });
+		assert.equal(r.isError, false, text(r));
+		assert.equal(log.lines()[0], 'site exec yes', name);
+	}
+});
+
+test('ddev_clone writes the user name block of the parent before it starts the parent', async () => {
+	const log = blockLog();
+	const config = tempConfig({ ddev: cloneFake('', log.script).bin, previewHost: '{project}.dev.internal', previewPort: false });
+	const server = cloneServer(config);
+	const parentDir = await makeParent(server, config);
+	for (const f of loginFiles(path.join(parentDir, '.ddev'))) fs.rmSync(f, { force: true });
+	log.clear();
+	const r = await server.callTool('ddev_clone', cloneArgs);
+	assert.equal(r.isError, false, text(r));
+	assert.deepEqual(log.lines().filter((l) => / start /.test(l)), ['copy start yes', 'site start yes']);
+});
+
+test('ddev_import_db writes the user name block before its first restart', async () => {
+	const { server, config } = await watchSetup();
+	const log = blockLog();
+	const script = fs.readFileSync(config.ddev, 'utf8');
+	fs.writeFileSync(config.ddev, script.replace('#!/bin/sh\n', () => `#!/bin/sh\n${log.script}\n`));
+	for (const f of loginFiles(path.join(config.projectsDir, 'site', '.ddev'))) fs.rmSync(f, { force: true });
+	const r = await server.callTool('ddev_import_db', importArgs);
+	assert.equal(r.isError, false, text(r));
+	assert.equal(log.lines()[0], 'site restart yes');
+});
+
+test('writeLoginBlock keeps the old file and leaves no temporary file when the write fails', (t) => {
+	const temps = (d) => [d, path.join(d, 'php')].flatMap((x) => fs.readdirSync(x)).filter((f) => f.endsWith('.tmp'));
+	const { ddev } = makeProject(tempConfig(), 'site');
+	const [php] = loginFiles(ddev);
+	m.writeLoginBlock(ddev, ['admin']);
+	t.mock.method(fs, 'renameSync', () => { throw new Error('disk full'); });
+	assert.throws(() => m.writeLoginBlock(ddev, ['demo']), /disk full/);
+	t.mock.restoreAll();
+	assert.deepEqual(temps(ddev), []);
+	assert.equal(fs.readFileSync(php, 'utf8'), m.loginsPhp(['admin']));
+	// A file that a stopped server with the same process ID left.
+	fs.writeFileSync(`${php}.${process.pid}.tmp`, 'old');
+	m.writeLoginBlock(ddev, ['demo']);
+	assert.equal(fs.readFileSync(php, 'utf8'), m.loginsPhp(['demo']));
+	assert.deepEqual(temps(ddev), []);
+});
+
+const phpMissing = require('node:child_process').spawnSync('php', ['-v']).status !== 0 && 'needs php';
+
+test('PHP runs the user name block: it adds the names, except those of existing users and in the WordPress test suite', { skip: phpMissing }, () => {
+	const file = path.join(tmp('php-'), m.LOGINS_PHP_FILE);
+	fs.writeFileSync(file, m.loginsPhp(['taken', 'admin', 'site owner']));
+	const run = (before) => {
+		const code = `function username_exists( $n ) { return 'taken' === $n ? 1 : false; } ${before} require ${JSON.stringify(file)}; echo json_encode( $GLOBALS['wp_filter']['illegal_user_logins'][10]['ddev-mcp']['function']( [ 'x' ] ) );`;
+		return JSON.parse(require('node:child_process').execFileSync('php', ['-n', '-r', code], { encoding: 'utf8' }));
+	};
+	assert.deepEqual(run(''), ['x', 'admin', 'site owner']);
+	assert.deepEqual(run("define( 'WP_TESTS_DOMAIN', 'example.org' );"), ['x']);
+});
+
+test('the user name block loads the xhprof file of DDEV when xhprof is on', { skip: phpMissing }, () => {
+	const dir = tmp('xhprof-');
+	const prepend = path.join(dir, 'prepend.php');
+	fs.writeFileSync(prepend, "<?php echo 'profiler';");
+	// json stands in for the xhprof extension, which PHP here may not have.
+	const code = (ext) => m.loginsPhp(['admin']).replaceAll('/usr/local/bin/xhprof/xhprof_prepend.php', prepend).replace("'xhprof'", `'${ext}'`);
+	const run = (ext) => {
+		const file = path.join(dir, `${ext}.php`);
+		fs.writeFileSync(file, code(ext));
+		return require('node:child_process').execFileSync('php', ['-n', file], { encoding: 'utf8' });
+	};
+	assert.equal(run('json'), 'profiler');
+	assert.equal(run('no_such_extension'), '');
+});
