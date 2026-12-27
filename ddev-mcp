@@ -168,8 +168,9 @@ const LOGINS_INI = [
 ].join('\n');
 // The names go into PHP single quotes, so quotes and backslashes are refused.
 // WordPress trims user names and joins repeated spaces before it compares
-// them, so only single spaces between other characters can match.
-const LOGIN = /^[A-Za-z0-9_.@-]+( [A-Za-z0-9_.@-]+)*$/;
+// them, so only single spaces between other characters can match. It refuses
+// names longer than 60 characters itself.
+const LOGIN = /^(?=.{1,60}$)[A-Za-z0-9_.@-]+( [A-Za-z0-9_.@-]+)*$/;
 // PHP has one auto_prepend_file. The xhprof settings of DDEV use it for this
 // file, and LOGINS_INI replaces that value, so LOGINS_PHP_FILE loads the file.
 const XHPROF_PREPEND = '/usr/local/bin/xhprof/xhprof_prepend.php';
@@ -186,7 +187,11 @@ function loginsPhp(logins) {
 		"\t\tif ( defined( 'WP_TESTS_DOMAIN' ) ) {",
 		'\t\t\treturn $logins;',
 		'\t\t}',
-		`\t\treturn array_merge( (array) $logins, [${logins.length ? ` ${logins.map((l) => `'${l}'`).join(', ')} ` : ''}] );`,
+		`\t\t$blocked = [${logins.length ? ` ${logins.map((l) => `'${l}'`).join(', ')} ` : ''}];`,
+		'\t\t// WordPress also checks the names when it updates a user, for example',
+		'\t\t// for a password reset, so the names of existing users stay allowed.',
+		"\t\t$unused = array_filter( $blocked, static function ( $name ) { return ! username_exists( $name ); } );",
+		'\t\treturn array_merge( (array) $logins, $unused );',
 		'\t},',
 		'];',
 		'',
@@ -200,8 +205,9 @@ function loginsPhp(logins) {
 
 // Writes the two files when they are missing or old. The PHP file goes first,
 // because PHP stops with an error when auto_prepend_file does not exist. For
-// the same reason, a rename replaces an old file in one step. An empty list
-// adds no files, but empties the list of a project that has them.
+// the same reason, a rename replaces an old file in one step. The process ID
+// keeps the temporary files of two servers apart. An empty list adds no files,
+// but empties the list of a project that has them.
 function writeLoginBlock(ddevDir, logins) {
 	const files = [[LOGINS_PHP_FILE, loginsPhp(logins)], [LOGINS_INI_FILE, LOGINS_INI]];
 	if (!logins.length && !files.some(([f]) => lstatOrNull(path.join(ddevDir, f)))) return;
@@ -210,7 +216,7 @@ function writeLoginBlock(ddevDir, logins) {
 	for (const [name, wanted] of files) {
 		const file = path.join(ddevDir, name);
 		if (lstatOrNull(file) && fs.readFileSync(file, 'utf8') === wanted) continue;
-		const temp = `${file}.tmp`;
+		const temp = `${file}.${process.pid}.tmp`;
 		fs.rmSync(temp, { force: true });
 		try {
 			fs.writeFileSync(temp, wanted, { flag: 'wx', mode: 0o644 });
@@ -375,7 +381,7 @@ function checkConfig(c) {
 		if (!Array.isArray(v) || v.length === 0 || !v.every((s) => typeof s === 'string' && s !== '')) fail(`${key} must be a non-empty list of strings`);
 	}
 	if (!Array.isArray(c.blockedLogins) || !c.blockedLogins.every((l) => typeof l === 'string' && LOGIN.test(l))) {
-		fail('blockedLogins must be a list of user names with letters, digits, _ . @ - and single spaces between them only');
+		fail('blockedLogins must be a list of user names of at most 60 characters: letters, digits, _ . @ - and single spaces between them');
 	}
 	for (const key of ['portMin', 'portMax']) {
 		if (!Number.isInteger(c[key]) || c[key] < 1 || c[key] > 65535) fail(`${key} must be an integer from 1 to 65535`);

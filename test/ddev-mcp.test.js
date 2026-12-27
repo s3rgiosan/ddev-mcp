@@ -2937,9 +2937,9 @@ test('loadConfig checks blockedLogins and accepts an empty list', () => {
 		fs.writeFileSync(file, JSON.stringify({ blockedLogins }));
 		return m.loadConfig(file).blockedLogins;
 	};
-	for (const bad of ['admin', null, [1], [''], ["a'b"], ['a\\'], ['a\nb'], [' '], ['admin '], [' admin'], ['a  b']]) assert.throws(() => load(bad), /blockedLogins must be a list of user names/);
+	for (const bad of ['admin', null, [1], [''], ["a'b"], ['a\\'], ['a\nb'], [' '], ['admin '], [' admin'], ['a  b'], ['a'.repeat(61)]]) assert.throws(() => load(bad), /blockedLogins must be a list of user names/);
 	assert.deepEqual(load([]), []);
-	assert.deepEqual(load(['admin', 'web.master@x', 'site owner']), ['admin', 'web.master@x', 'site owner']);
+	assert.deepEqual(load(['admin', 'web.master@x', 'site owner', 'a'.repeat(60)]), ['admin', 'web.master@x', 'site owner', 'a'.repeat(60)]);
 	for (const name of ['admin', 'test', 'demo']) assert.ok(m.DEFAULTS.blockedLogins.includes(name));
 });
 
@@ -3035,25 +3035,29 @@ test('ddev_import_db writes the user name block before its first restart', async
 });
 
 test('writeLoginBlock keeps the old file and leaves no temporary file when the write fails', (t) => {
+	const temps = (d) => [d, path.join(d, 'php')].flatMap((x) => fs.readdirSync(x)).filter((f) => f.endsWith('.tmp'));
 	const { ddev } = makeProject(tempConfig(), 'site');
 	const [php] = loginFiles(ddev);
 	m.writeLoginBlock(ddev, ['admin']);
 	t.mock.method(fs, 'renameSync', () => { throw new Error('disk full'); });
 	assert.throws(() => m.writeLoginBlock(ddev, ['demo']), /disk full/);
 	t.mock.restoreAll();
+	assert.deepEqual(temps(ddev), []);
 	assert.equal(fs.readFileSync(php, 'utf8'), m.loginsPhp(['admin']));
+	// A file that a stopped server with the same process ID left.
+	fs.writeFileSync(`${php}.${process.pid}.tmp`, 'old');
 	m.writeLoginBlock(ddev, ['demo']);
 	assert.equal(fs.readFileSync(php, 'utf8'), m.loginsPhp(['demo']));
-	assert.deepEqual([ddev, path.join(ddev, 'php')].flatMap((d) => fs.readdirSync(d)).filter((f) => f.endsWith('.tmp')), []);
+	assert.deepEqual(temps(ddev), []);
 });
 
 const phpMissing = require('node:child_process').spawnSync('php', ['-v']).status !== 0 && 'needs php';
 
-test('PHP runs the user name block: it adds the names, except in the WordPress test suite', { skip: phpMissing }, () => {
+test('PHP runs the user name block: it adds the names, except those of existing users and in the WordPress test suite', { skip: phpMissing }, () => {
 	const file = path.join(tmp('php-'), m.LOGINS_PHP_FILE);
-	fs.writeFileSync(file, m.loginsPhp(['admin', 'site owner']));
+	fs.writeFileSync(file, m.loginsPhp(['taken', 'admin', 'site owner']));
 	const run = (before) => {
-		const code = `${before} require ${JSON.stringify(file)}; echo json_encode( $GLOBALS['wp_filter']['illegal_user_logins'][10]['ddev-mcp']['function']( [ 'x' ] ) );`;
+		const code = `function username_exists( $n ) { return 'taken' === $n ? 1 : false; } ${before} require ${JSON.stringify(file)}; echo json_encode( $GLOBALS['wp_filter']['illegal_user_logins'][10]['ddev-mcp']['function']( [ 'x' ] ) );`;
 		return JSON.parse(require('node:child_process').execFileSync('php', ['-n', '-r', code], { encoding: 'utf8' }));
 	};
 	assert.deepEqual(run(''), ['x', 'admin', 'site owner']);
