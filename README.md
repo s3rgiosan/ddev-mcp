@@ -207,6 +207,7 @@ Projects made by hand have no registry entry and are refused. Make them again wi
 | `sanitizeDir` | none | Absolute path. Clean-up SQL for `ddev_import_db`. Required with `intakeDir` |
 | `cloneMaxBytes` | `21474836480` (20 GiB) | Most bytes of files that `ddev_clone` copies. Sparse files count with their full size |
 | `cloneMaxFiles` | `500000` | Most files, folders and symlinks that `ddev_clone` copies |
+| `blockedLogins` | `admin`, `administrator`, `root`, `test`, `tester`, `testuser`, `demo`, `user`, `guest`, `wordpress`, `snapshots` | User names that WordPress refuses for new users. Exact names, any letter case. `[]` turns it off |
 
 `ddev_create` also sets `bind_all_interfaces`, `DDEV_PRIMARY_URL=http://<previewHost>:<port>` (`http://<previewHost>` when `previewPort` is `false`) and `WP_CLI_ALLOW_ROOT=1` (container root is how rootless works).
 
@@ -214,6 +215,7 @@ Files `ddev_create` adds in `.ddev`, besides `docker-compose.ddev-ro.yaml`:
 
 - `docker-compose.ddev-hosts.yaml`, when `previewPort` is `false` and `previewHost` is a name: the project's host names (and `<subdomain>.<host>` for each of `subdomains`) resolve to `127.0.0.1` in the web container. WordPress requests to its own URL (WP-Cron, Site Health) then reach the container's web server. Containers usually have no DNS for these names. Also put the names in the containers' `NO_PROXY` when they use a proxy.
 - `nginx/production-media.conf`, when `production_url` is set: a request for a file that isn't in the local `wp-content/uploads` gets a `302` to the same path on production, so the local site needs no copy of the media. Each subdomain goes to the same subdomain of the production host. The file also sends `Referrer-Policy: same-origin`, because sites with hotlink protection refuse media requests that carry another site's Referer.
+- `ddev-mcp-logins.php` and `php/ddev-mcp-logins.ini`, when `blockedLogins` has names: PHP runs the file before every script, and it adds the names to WordPress's `illegal_user_logins` filter. WP-CLI, wp-admin and plugins that use `wp_insert_user()` get "Sorry, that username is not allowed." `ddev_start` and `ddev_restart` also write the files, so older projects get them on the next start. `wp core install` with a blocked `--admin_user` reports success but makes no user: choose another name. A user that already has a blocked name can still log in, but WordPress refuses changes to it. This stops a careless command, not a determined one: SQL and `php -n` go around it.
 
 DDEV rewrites `wp-config.php` on start while the file has the `#ddev-generated` line. Remove that line before changing `wp-config.php`. `disable_settings_management: true` stops DDEV from writing `wp-config.php` and `wp-config-ddev.php` at all, for example when the repository is the whole site root.
 

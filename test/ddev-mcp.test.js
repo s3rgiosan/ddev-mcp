@@ -2926,3 +2926,68 @@ test('batch elements that have not started at shutdown get an error', async () =
 test('the 503 file keeps /phpstatus open for the health check', () => {
 	assert.match(m.IMPORT_CONF, /^if \(\$uri != \/phpstatus\) \{\n {4}return 503;\n\}$/m);
 });
+
+// Blocked user names
+
+const loginFiles = (ddev) => [m.LOGINS_PHP_FILE, m.LOGINS_INI_FILE].map((f) => path.join(ddev, f));
+
+test('loadConfig checks blockedLogins and accepts an empty list', () => {
+	const file = path.join(tmp('cfg-'), 'c.json');
+	const load = (blockedLogins) => {
+		fs.writeFileSync(file, JSON.stringify({ blockedLogins }));
+		return m.loadConfig(file).blockedLogins;
+	};
+	for (const bad of ['admin', null, [1], [''], ["a'b"], ['a\\'], ['a\nb']]) assert.throws(() => load(bad), /blockedLogins must be a list of user names/);
+	assert.deepEqual(load([]), []);
+	assert.deepEqual(load(['admin', 'web.master@x']), ['admin', 'web.master@x']);
+	for (const name of ['admin', 'test', 'demo']) assert.ok(m.DEFAULTS.blockedLogins.includes(name));
+});
+
+test('ddev_create writes the user name block', async () => {
+	const fake = fakeDdev();
+	const config = tempConfig({ ddev: fake.bin, blockedLogins: ['admin', 'demo'] });
+	const r = await m.createServer(config).callTool('ddev_create', createArgs);
+	assert.equal(r.isError, false, text(r));
+	const [php, ini] = loginFiles(path.join(config.projectsDir, 'site', '.ddev'));
+	assert.match(fs.readFileSync(php, 'utf8'), /\[ 'admin', 'demo' \]/);
+	assert.match(fs.readFileSync(ini, 'utf8'), /^auto_prepend_file = \/var\/www\/html\/\.ddev\/ddev-mcp-logins\.php$/m);
+	for (const f of [php, ini]) assert.equal(fs.statSync(f).mode & 0o777, 0o644);
+	assert.doesNotThrow(() => m.verifyProject(config, 'site'));
+});
+
+test('ddev_start and ddev_restart write the user name block in a project that does not have the current one', async () => {
+	const fake = fakeDdev();
+	const config = tempConfig({ ddev: fake.bin, blockedLogins: ['admin'] });
+	const { ddev } = makeProject(config, 'site');
+	const [php, ini] = loginFiles(ddev);
+	const server = m.createServer(config);
+	await server.callTool('wp', { project: 'site', args: ['user', 'list'] });
+	assert.ok(!fs.existsSync(php));
+	assert.equal((await server.callTool('ddev_start', { project: 'site' })).isError, false);
+	assert.equal(fs.readFileSync(php, 'utf8'), m.loginsPhp(['admin']));
+	fs.writeFileSync(php, '<?php // old\n');
+	fs.unlinkSync(ini);
+	assert.equal((await server.callTool('ddev_restart', { project: 'site' })).isError, false);
+	assert.equal(fs.readFileSync(php, 'utf8'), m.loginsPhp(['admin']));
+	assert.equal(fs.readFileSync(ini, 'utf8'), m.LOGINS_INI);
+});
+
+test('an empty blockedLogins adds no files and empties the block of a project that has one', async () => {
+	const fake = fakeDdev();
+	const config = tempConfig({ ddev: fake.bin, blockedLogins: [] });
+	const { ddev } = makeProject(config, 'site');
+	const [php, ini] = loginFiles(ddev);
+	const server = m.createServer(config);
+	await server.callTool('ddev_start', { project: 'site' });
+	assert.ok(!fs.existsSync(php) && !fs.existsSync(ini));
+	m.writeLoginBlock(ddev, ['admin']);
+	await server.callTool('ddev_restart', { project: 'site' });
+	assert.equal(fs.readFileSync(php, 'utf8'), m.loginsPhp([]));
+	assert.ok(fs.existsSync(ini));
+});
+
+test('the wp tool names the blocked user names and the wp core install trap', () => {
+	const wp = (blockedLogins) => m.buildTools({ ...m.DEFAULTS, blockedLogins }).wp.description;
+	assert.match(wp(['admin', 'demo']), /refuses new users named admin, demo\. With one of these names, wp core install reports success but makes no user\./);
+	assert.doesNotMatch(wp([]), /refuses/);
+});
