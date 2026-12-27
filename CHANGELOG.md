@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.1.0] (2026-12-27)
+
 ### Added
 
 - WordPress refuses new users with a generic name, such as `admin`, `test` or `demo`, in every project. `blockedLogins` in the config holds the names, and `[]` turns it off. Projects that exist get the block the next time a ddev-mcp tool starts their containers. Projects that already run get it on the next `ddev_start` or `ddev_restart`. Users that already have such a name keep working. The WordPress test suite can still use every name.
@@ -20,6 +22,7 @@
 - At start, the server refuses an unsafe setup: a config file that root does not own or that others can write, a `projectsDir` mount without `nosuid` and `nodev`, or a home folder of the server user that is open to the group or others.
 - Commands run with `spawn`, a fixed environment, a timeout and an output cap, one tool call at a time. Every call is logged.
 
-[Unreleased]: https://github.com/s3rgiosan/ddev-mcp/compare/1.0.1...HEAD
+[Unreleased]: https://github.com/s3rgiosan/ddev-mcp/compare/1.1.0...HEAD
+[1.1.0]: https://github.com/s3rgiosan/ddev-mcp/compare/1.0.1...1.1.0
 [1.0.1]: https://github.com/s3rgiosan/ddev-mcp/compare/1.0.0...1.0.1
 [1.0.0]: https://github.com/s3rgiosan/ddev-mcp/releases/tag/1.0.0
