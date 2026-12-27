@@ -4,7 +4,7 @@
 
 ### Added
 
-- WordPress refuses new users with a generic name, such as `admin`, `test` or `demo`, in every project. `blockedLogins` in the config holds the names, and `[]` turns it off. Projects that exist get the block on the next `ddev_start` or `ddev_restart`.
+- WordPress refuses new users with a generic name, such as `admin`, `test` or `demo`, in every project. `blockedLogins` in the config holds the names, and `[]` turns it off. Projects that exist get the block the next time their containers start. Projects that already run get it on the next `ddev_start` or `ddev_restart`. The WordPress test suite can still use every name.
 
 ## [1.0.1] (2026-12-18)
 

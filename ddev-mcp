@@ -167,7 +167,12 @@ const LOGINS_INI = [
 	'',
 ].join('\n');
 // The names go into PHP single quotes, so quotes and backslashes are refused.
-const LOGIN = /^[A-Za-z0-9 _.@-]+$/;
+// WordPress trims user names and joins repeated spaces before it compares
+// them, so only single spaces between other characters can match.
+const LOGIN = /^[A-Za-z0-9_.@-]+( [A-Za-z0-9_.@-]+)*$/;
+// PHP has one auto_prepend_file. The xhprof settings of DDEV use it for this
+// file, and LOGINS_INI replaces that value, so LOGINS_PHP_FILE loads the file.
+const XHPROF_PREPEND = '/usr/local/bin/xhprof/xhprof_prepend.php';
 
 function loginsPhp(logins) {
 	return [
@@ -177,16 +182,26 @@ function loginsPhp(logins) {
 		"$GLOBALS['wp_filter']['illegal_user_logins'][10]['ddev-mcp'] = [",
 		"\t'accepted_args' => 1,",
 		"\t'function'      => static function ( $logins ) {",
+		'\t\t// The WordPress test suite installs its site with the user admin.',
+		"\t\tif ( defined( 'WP_TESTS_DOMAIN' ) ) {",
+		'\t\t\treturn $logins;',
+		'\t\t}',
 		`\t\treturn array_merge( (array) $logins, [${logins.length ? ` ${logins.map((l) => `'${l}'`).join(', ')} ` : ''}] );`,
 		'\t},',
 		'];',
+		'',
+		'// ddev xhprof on needs this file before every script.',
+		`if ( extension_loaded( 'xhprof' ) && is_file( '${XHPROF_PREPEND}' ) ) {`,
+		`\trequire_once '${XHPROF_PREPEND}';`,
+		'}',
 		'',
 	].join('\n');
 }
 
 // Writes the two files when they are missing or old. The PHP file goes first,
-// because PHP stops with an error when auto_prepend_file does not exist. An
-// empty list adds no files, but empties the list of a project that has them.
+// because PHP stops with an error when auto_prepend_file does not exist. For
+// the same reason, a rename replaces an old file in one step. An empty list
+// adds no files, but empties the list of a project that has them.
 function writeLoginBlock(ddevDir, logins) {
 	const files = [[LOGINS_PHP_FILE, loginsPhp(logins)], [LOGINS_INI_FILE, LOGINS_INI]];
 	if (!logins.length && !files.some(([f]) => lstatOrNull(path.join(ddevDir, f)))) return;
@@ -194,11 +209,16 @@ function writeLoginBlock(ddevDir, logins) {
 	if (!lstatOrNull(phpDir)) fs.mkdirSync(phpDir, 0o755);
 	for (const [name, wanted] of files) {
 		const file = path.join(ddevDir, name);
-		if (lstatOrNull(file)) {
-			if (fs.readFileSync(file, 'utf8') === wanted) continue;
-			fs.unlinkSync(file);
+		if (lstatOrNull(file) && fs.readFileSync(file, 'utf8') === wanted) continue;
+		const temp = `${file}.tmp`;
+		fs.rmSync(temp, { force: true });
+		try {
+			fs.writeFileSync(temp, wanted, { flag: 'wx', mode: 0o644 });
+			fs.renameSync(temp, file);
+		} catch (e) {
+			fs.rmSync(temp, { force: true });
+			throw e;
 		}
-		fs.writeFileSync(file, wanted, { flag: 'wx', mode: 0o644 });
 	}
 }
 
@@ -355,7 +375,7 @@ function checkConfig(c) {
 		if (!Array.isArray(v) || v.length === 0 || !v.every((s) => typeof s === 'string' && s !== '')) fail(`${key} must be a non-empty list of strings`);
 	}
 	if (!Array.isArray(c.blockedLogins) || !c.blockedLogins.every((l) => typeof l === 'string' && LOGIN.test(l))) {
-		fail('blockedLogins must be a list of user names with letters, digits, spaces and _ . @ - only');
+		fail('blockedLogins must be a list of user names with letters, digits, _ . @ - and single spaces between them only');
 	}
 	for (const key of ['portMin', 'portMax']) {
 		if (!Number.isInteger(c[key]) || c[key] < 1 || c[key] > 65535) fail(`${key} must be an integer from 1 to 65535`);
@@ -476,7 +496,7 @@ function buildTools(config) {
 			],
 		},
 		wp: {
-			description: `Run WP-CLI in the docroot of the web container, for example ["plugin", "list"].${config.blockedLogins.length ? ` WordPress refuses new users named ${config.blockedLogins.join(', ')}. With one of these names, wp core install reports success but makes no user.` : ''}`,
+			description: `Run WP-CLI in the docroot of the web container, for example ["plugin", "list"].${config.blockedLogins.length ? ` WordPress refuses new users named ${config.blockedLogins.join(', ')}. With one of these names, wp core install reports success but makes no user: add one with wp user create <name> <email> --role=administrator.` : ''}`,
 			inputSchema: projectArgs,
 			container: true,
 			run: (a, p) => inWeb(['wp', ...a.args], path.posix.join('/var/www/html', p.docroot)),
@@ -1929,6 +1949,7 @@ function createServer(config, { pathWalk = false } = {}) {
 		const harden = (...names) => names.forEach((n) => hardenDdev(path.join(config.projectsDir, n, '.ddev')));
 		const step = async (label, target, ddevArgs, show = (t) => t) => {
 			const v = verifyProject(config, target);
+			writeLoginBlock(path.join(v.dir, '.ddev'), config.blockedLogins);
 			log({ tool: name, project, step: label, args: ddevArgs });
 			const r = await runDdev(v.dir, ddevArgs, remaining(), null, { cancellable: true });
 			harden(target);
@@ -2099,6 +2120,7 @@ function createServer(config, { pathWalk = false } = {}) {
 		const nginxDir = path.join(ddevDir, 'nginx');
 		if (!lstatOrNull(nginxDir)) fs.mkdirSync(nginxDir, 0o755);
 		fs.writeFileSync(path.join(ddevDir, IMPORT_CONF_FILE), IMPORT_CONF, { flag: 'wx', mode: 0o644 });
+		writeLoginBlock(ddevDir, config.blockedLogins);
 		const p = verifyProject(config, project);
 		const restartArgs = tools.ddev_restart.run({ project });
 		log({ tool: name, project, step: 'restart (site closed)', args: restartArgs });
@@ -2305,7 +2327,9 @@ function createServer(config, { pathWalk = false } = {}) {
 			// the next start or restart.
 			const starts = name === 'ddev_start' || name === 'ddev_restart';
 			const opened = starts && removeImportConf(path.join(p.dir, '.ddev'));
-			if (starts) writeLoginBlock(path.join(p.dir, '.ddev'), config.blockedLogins);
+			// ddev exec starts a stopped project, so the container tools write
+			// the user name block too.
+			if (starts || tool.container) writeLoginBlock(path.join(p.dir, '.ddev'), config.blockedLogins);
 			const ddevArgs = tool.run(args, p);
 			log({ tool: name, project: args.project, args: ddevArgs });
 			const r = await runDdev(p.dir, ddevArgs, config.timeoutSeconds, null, { cancellable: true });
